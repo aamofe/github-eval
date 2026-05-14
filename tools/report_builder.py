@@ -1,0 +1,181 @@
+"""
+tools/report_builder.py — Assembles the final evaluation_report.md from all
+artefacts collected during the pipeline run.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+class ReportBuilder:
+    """Reads artefacts from report_dir and writes evaluation_report.md."""
+
+    def __init__(self, report_dir: str | Path) -> None:
+        self.report_dir = Path(report_dir)
+
+    def build(
+        self,
+        target_repo_url: str,
+        test_results: dict[str, Any] | None = None,
+        opentest_report_json: str | None = None,
+    ) -> Path:
+        """
+        Assemble evaluation_report.md and return its path.
+
+        Args:
+            target_repo_url:      URL of the evaluated repository.
+            test_results:         Dict with keys passed/failed/errors/coverage_pct.
+            opentest_report_json: Raw JSON string from opentest.
+        """
+        brd_path = self.report_dir / "brd.md"
+        scenarios_path = self.report_dir / "test_scenarios.md"
+        test_file = self.report_dir / "tests" / "test_generated.py"
+        pytest_log = self.report_dir / "test_logs" / "pytest.log"
+
+        brd_text = brd_path.read_text(encoding="utf-8") if brd_path.exists() else "_BRD not generated._"
+        scenarios_text = scenarios_path.read_text(encoding="utf-8") if scenarios_path.exists() else "_Scenarios not generated._"
+        test_code = test_file.read_text(encoding="utf-8") if test_file.exists() else "_Test code not generated._"
+        pytest_log_text = pytest_log.read_text(encoding="utf-8") if pytest_log.exists() else "_No pytest log._"
+
+        # Parse test results
+        tr = test_results or {}
+        passed = tr.get("passed", "N/A")
+        failed = tr.get("failed", "N/A")
+        errors_list: list[str] = tr.get("errors", [])
+        coverage = tr.get("coverage_pct", "N/A")
+
+        # Parse opentest summary
+        ot_summary = ""
+        if opentest_report_json:
+            try:
+                ot = json.loads(opentest_report_json)
+                if not ot.get("error") and not ot.get("skipped"):
+                    ot_summary = (
+                        f"| Total | {ot.get('total', 'N/A')} |\n"
+                        f"| Passed | {ot.get('passed', 'N/A')} |\n"
+                        f"| Failed | {ot.get('failed', 'N/A')} |\n"
+                        f"| Duration (ms) | {ot.get('duration_ms', 'N/A')} |"
+                    )
+            except Exception:
+                ot_summary = "_Could not parse opentest report._"
+
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        repo_name = target_repo_url.rstrip("/").split("/")[-1]
+
+        # ---- Build the Markdown report --------------------------------
+        lines: list[str] = [
+            f"# Evaluation Report: {repo_name}",
+            "",
+            f"**Target repository**: [{target_repo_url}]({target_repo_url})  ",
+            f"**Generated at**: {now}  ",
+            "",
+            "---",
+            "",
+            "## 1. Summary",
+            "",
+            "| Metric | Value |",
+            "|--------|-------|",
+            f"| Tests passed | {passed} |",
+            f"| Tests failed | {failed} |",
+            f"| Code coverage | {coverage}% |",
+            "",
+        ]
+
+        if errors_list:
+            lines += [
+                "### Failing Tests",
+                "",
+                *[f"- `{e}`" for e in errors_list],
+                "",
+            ]
+
+        lines += [
+            "---",
+            "",
+            "## 2. Business Requirements Document (BRD)",
+            "",
+            brd_text,
+            "",
+            "---",
+            "",
+            "## 3. Test Scenarios",
+            "",
+            scenarios_text,
+            "",
+            "---",
+            "",
+            "## 4. Generated Test Code",
+            "",
+            "```python",
+            test_code[:6000],
+            "```",
+            *(["_[truncated]_"] if len(test_code) > 6000 else []),
+            "",
+            "---",
+            "",
+            "## 5. Test Execution Log (tail)",
+            "",
+            "```",
+            pytest_log_text[-3000:],
+            "```",
+            "",
+        ]
+
+        if ot_summary:
+            lines += [
+                "---",
+                "",
+                "## 6. OpenTest Report",
+                "",
+                "| Metric | Value |",
+                "|--------|-------|",
+                ot_summary,
+                "",
+            ]
+
+        lines += [
+            "---",
+            "",
+            "## 7. Recommendations",
+            "",
+            self._generate_recommendations(tr),
+            "",
+            "---",
+            "",
+            f"_Report generated by GitHub Auto-Evaluation System_",
+        ]
+
+        report_path = self.report_dir / "evaluation_report.md"
+        report_path.write_text("\n".join(lines), encoding="utf-8")
+        logger.info("evaluation_report.md written to %s", report_path)
+        return report_path
+
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _generate_recommendations(tr: dict[str, Any]) -> str:
+        recs: list[str] = []
+        failed = tr.get("failed", 0)
+        coverage = tr.get("coverage_pct", 100)
+
+        if isinstance(failed, int) and failed > 0:
+            recs.append(
+                f"- **{failed} test(s) failed**: review the execution log for root causes "
+                "and fix the underlying implementation or update the test assertions."
+            )
+        if isinstance(coverage, (int, float)) and coverage < 70:
+            recs.append(
+                f"- **Low coverage ({coverage}%)**: consider adding tests for untested "
+                "modules, especially core business-logic classes."
+            )
+        if not recs:
+            recs.append("- All generated tests passed. Consider expanding the test suite with additional edge-case scenarios.")
+
+        return "\n".join(recs)

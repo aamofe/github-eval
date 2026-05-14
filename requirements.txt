@@ -1,0 +1,10 @@
+crewai>=0.80.0
+crewai-tools>=0.20.0
+pygithub>=2.3.0
+docker>=7.0.0
+python-dotenv>=1.0.0
+requests>=2.31.0
+pydantic>=2.0.0
+gitpython>=3.1.40
+openai>=1.30.0
+litellm

@@ -13,7 +13,7 @@ Key fixes vs previous versions:
   4. GitHub push disabled (commented out) — local-only mode.
   5. max_tokens + temperature set to prevent garbled output loops.
 """
-import re
+
 import json
 import os
 import logging
@@ -229,58 +229,75 @@ def run_skill_tool(skill_name: str, params_json: str) -> str:
 
 @tool("execute_tests")
 def execute_tests_tool(
-    container_name: str,
     tests_dir: str,
     report_dir: str,
     target_repo_url: str,
+    container_name: str | None = None,   # 可选，忽略
 ) -> str:
     """
-    Full test cycle: copy tests into container → pytest → self-healing →
-    opentest → build evaluation_report.md.
+    Full test cycle: copy tests into container → pytest → self-healing → opentest → build evaluation_report.md.
+    The `container_name` parameter is ignored; the tool automatically finds or creates a suitable container.
     Returns JSON summary: {passed, failed, errors, coverage_pct}.
     """
-    # 1. 验证并确保容器可用
+    import subprocess
+    import json
+    from datetime import datetime
+    from pathlib import Path
+    from tools.docker_tools import DockerTools
+    from tools.executor import TestExecutor
+
+    repo_name = target_repo_url.rstrip("/").split("/")[-1]
+    clone_path = Path(f"./tmp/{repo_name}").resolve()
+    tests_path = Path(tests_dir)
+
+    def get_container():
+        out = subprocess.run(
+            ["docker", "ps", "--format", "{{.Names}}"],
+            capture_output=True, text=True, timeout=10
+        ).stdout
+        for name in out.splitlines():
+            if name.startswith(f"eval-{repo_name}-"):
+                return name
+        docker = DockerTools()
+        ts = datetime.utcnow().strftime("%Y%m%d%H%M%S")
+        new_name = f"eval-{repo_name}-{ts}"
+        docker.create_container(new_name, str(clone_path))
+        return new_name
+
     try:
-        # 检查容器是否存在且运行
-        subprocess.run(["docker", "inspect", container_name], capture_output=True, check=True)
-        subprocess.run(["docker", "exec", container_name, "echo", "ok"], capture_output=True, check=True)
-        logger.info("Container %s is valid and running.", container_name)
-    except Exception:
-        logger.warning("Container %s is not available. Attempting to get/create a valid container...", container_name)
-        # 从 target_repo_url 提取 repo_name
-        repo_name = target_repo_url.rstrip("/").split("/")[-1]
-        clone_path = f"./tmp/{repo_name}"
-        # 调用现有的 ensure_docker_container 工具获取有效容器名
-        result = ensure_docker_container_tool(repo_name, clone_path)
-        # 解析返回字符串中的 container_name
-        import re
-        match = re.search(r"container_name=([^\s,]+)", result)
-        if match:
-            container_name = match.group(1)
-            logger.info("Now using container: %s", container_name)
-        else:
-            raise RuntimeError(f"Failed to obtain a valid container from: {result}")
+        container = get_container()
+        logger.info("Using container: %s", container)
+    except Exception as e:
+        error_json = {"error": f"Container creation failed: {e}", "passed": 0, "failed": 0, "errors": [str(e)], "coverage_pct": 0}
+        return json.dumps(error_json)
 
-    # 2. 执行测试
-    summary = TestExecutor().execute(
-        container_name=container_name,
-        tests_dir=tests_dir,
-        report_dir=report_dir,
-        target_repo_url=target_repo_url,
-    )
-    return json.dumps(summary)
+    if not tests_path.exists():
+        error_json = {"error": f"Tests directory not found: {tests_dir}", "passed": 0, "failed": 0, "errors": [], "coverage_pct": 0}
+        return json.dumps(error_json)
 
+    try:
+        summary = TestExecutor().execute(
+            container_name=container,
+            tests_dir=str(tests_path),
+            report_dir=report_dir,
+            target_repo_url=target_repo_url,
+        )
+    except Exception as e:
+        logger.exception("Test execution failed")
+        summary = {"error": str(e), "passed": 0, "failed": 0, "errors": [str(e)], "coverage_pct": 0}
+
+    return json.dumps(summary)    
 
 @tool("push_report_to_github")
 def push_report_to_github_tool(source_dir: str, run_id: str) -> str:
-    """[DISABLED] Push evaluation report to GitHub. Currently a no-op."""
-    # Uncomment below to re-enable:
-    # gh = GithubTools()
-    # url = os.environ["REPORT_REPO_URL"]
-    # gh.push_report(url, source_dir, run_id, f"chore: eval report {run_id}")
-    # return f"Report pushed to {url}/{run_id}"
-    logger.info("push_report_to_github: disabled, skipping.")
-    return f"[DISABLED] Report saved locally at {source_dir}"
+    """Push the evaluation report directory to the configured REPORT_REPO_URL on GitHub."""
+    report_repo_url = os.getenv("REPORT_REPO_URL", "").strip()
+    if not report_repo_url:
+        return "SKIPPED: REPORT_REPO_URL not set in .env"
+    gh = GithubTools()
+    commit_msg = f"chore: eval report {run_id}"
+    url = gh.push_report(report_repo_url, source_dir, run_id, commit_msg)
+    return f"Report pushed → {url}"
 
 
 # ---------------------------------------------------------------------------
@@ -379,12 +396,12 @@ class EvaluationCrew:
     def _reporter_agent(self) -> Agent:
         return Agent(
             role="Evaluation Reporter",
-            goal="Confirm the report is saved locally and clean up the container.",
+            goal="Confirm the report file exists and clean up the Docker container.",
             backstory=(
-                "Technical writer who compiles clear evaluation reports "
-                "and reliably cleans up resources."
+                "Technical writer who verifies evaluation reports are complete "
+                "and reliably cleans up resources after each run."
             ),
-            tools=[destroy_docker_container_tool],   # push disabled
+            tools=[destroy_docker_container_tool],   # push is handled by main.py CLI
             llm=self._llm, verbose=True, allow_delegation=False,
         )
 
@@ -393,7 +410,17 @@ class EvaluationCrew:
     # ------------------------------------------------------------------
 
     def _make_tasks(self, ctx: EvalContext,
-                    env_a, ana_a, tgen_a, exec_a, rep_a) -> list[Task]:
+                    env_a, ana_a, tgen_a, exec_a, rep_a,
+                    user_query: str | None = None) -> list[Task]:
+
+        # Build a reusable query note inserted into relevant tasks
+        if user_query:
+            query_note = (
+                f"\n⭐ USER FOCUS: The user specifically asked: \"{user_query}\"\n"
+                "   Prioritise this topic in your analysis and outputs.\n"
+            )
+        else:
+            query_note = ""
 
         # ---- env task ------------------------------------------------
         skip_clone_note = (
@@ -434,16 +461,14 @@ class EvaluationCrew:
         t_analyze = Task(
             description=(
                 f"{brd_note}"
-                "1. Run 'business-rule-extraction' skill (skip if noted above). "
-                "The skill expects a JSON object with the following keys:\n"
-                "   - 'repo_path'   : path to the cloned repo\n"
-                "   - 'report_dir'  : directory where the BRD will be saved\n"
-                "   - 'container_name' (optional but recommended)\n"
-                f"   Example: {{\"repo_path\": \"{ctx.local_clone_path}\", "
-                f"\"report_dir\": \"{ctx.report_dir}\", "
-                f"\"container_name\": \"{ctx.container_name}\"}}\n"
+                f"{query_note}"
+                "1. Run 'business-rule-extraction' skill (skip if noted above).\n"
+                "   Pass params as JSON: "
+                f'{{ "repo_path": "{ctx.local_clone_path}", '
+                f'"report_dir": "{ctx.report_dir}", '
+                f'"container_name": "{ctx.container_name}" }}\n'
                 f"2. Ensure '{ctx.report_dir}/brd.md' exists with valid content.\n"
-                "3. Return the BRD content."
+                "3. Return the full BRD content."
             ),
             expected_output="BRD Markdown content.",
             agent=ana_a, context=[t_env],
@@ -460,17 +485,15 @@ class EvaluationCrew:
         t_testgen = Task(
             description=(
                 f"{testgen_note}"
-                "1. Run 'test-scenario-generation' skill. "
-                "The skill requires a JSON with 'brd_content' (the BRD text) and 'report_dir'.\n"
-                f"   Example: {{\"brd_content\": \"<BRD text from previous task>\", "
-                f"\"report_dir\": \"{ctx.report_dir}\"}}\n"
-                f"   Save result to '{ctx.report_dir}/test_scenarios.md'.\n"
-                "2. Run 'test-code-generation' skill. "
-                "It requires 'scenarios_content', 'report_dir', and 'repo_path'.\n"
-                f"   Example: {{\"scenarios_content\": \"<scenarios text>\", "
-                f"\"report_dir\": \"{ctx.report_dir}\", "
-                f"\"repo_path\": \"{ctx.local_clone_path}\"}}\n"
-                f"   Save generated test files to '{ctx.report_dir}/tests/'.\n"
+                f"{query_note}"
+                "1. Run 'test-scenario-generation' skill with params:\n"
+                f'   {{ "brd_content": "<BRD from previous task>", "report_dir": "{ctx.report_dir}" }}\n'
+                f"   Save to '{ctx.report_dir}/test_scenarios.md'.\n"
+                "2. Run 'test-code-generation' skill with params:\n"
+                f'   {{ "scenarios_content": "<scenarios text>", '
+                f'"report_dir": "{ctx.report_dir}", '
+                f'"repo_path": "{ctx.local_clone_path}" }}\n'
+                f"   Save to '{ctx.report_dir}/tests/'.\n"
                 "3. Return the tests directory path."
             ),
             expected_output=f"{ctx.report_dir}/tests/",
@@ -480,23 +503,21 @@ class EvaluationCrew:
         # ---- execute task --------------------------------------------
         t_execute = Task(
             description=(
-                "Run the full test cycle using the 'execute_tests' tool.\n"
-                "The container name must be taken from the output of the first task (Environment Setup Specialist),\n"
-                "which returned a string like 'container_name=...'. Extract the container name from that output.\n"
-                "Provide the following parameters:\n"
+                "Call the 'execute_tests' tool with the following parameters:\n"
                 f"  - tests_dir      = '{ctx.report_dir}/tests'\n"
                 f"  - report_dir     = '{ctx.report_dir}'\n"
-                f"  - target_repo_url= '{ctx.target_repo_url}'\n"
-                "Return the JSON summary from the tool."
+                f"  - target_repo_url = '{ctx.target_repo_url}'\n"
+                f"  - container_name = 'auto'   (any string, tool will ignore it)\n"
+                "After the tool returns, **immediately output the JSON string as your Final Answer**."
             ),
             expected_output='{"passed": N, "failed": N, "errors": [...], "coverage_pct": X}',
             agent=exec_a,
-            context=[t_testgen],   # t_testgen 的 context 链包含 t_env，所以 Agent 可访问
+            context=[t_testgen],
         )
 
-        # ---- report task (local only, no GitHub push) ----------------
+        # ---- report task — local confirmation + container cleanup ----
         prior_note = ""
-        if ctx.prior_report_dir and (ctx.prior_report_dir/"evaluation_report.md").exists():
+        if ctx.prior_report_dir and (ctx.prior_report_dir / "evaluation_report.md").exists():
             prior_note = (
                 f"NOTE: A previous report exists at "
                 f"'{ctx.prior_report_dir}/evaluation_report.md'. "
@@ -505,12 +526,11 @@ class EvaluationCrew:
         t_report = Task(
             description=(
                 f"{prior_note}"
-                f"1. Confirm '{ctx.report_dir}/evaluation_report.md' exists "
-                f"   (it was created by execute_tests). "
-                f"   If missing, write a brief summary from the test results.\n"
+                f"1. Confirm '{ctx.report_dir}/evaluation_report.md' exists. "
+                "   If missing, write a brief summary from the test results.\n"
                 f"2. Destroy the Docker container '{ctx.container_name}'.\n"
-                f"3. Return the local path: '{ctx.report_dir}/evaluation_report.md'"
-                # "   [GitHub push is disabled — local only]"
+                f"3. Return the local path: '{ctx.report_dir}/evaluation_report.md'\n"
+                "   (GitHub push is handled separately by the CLI — do NOT call push tool.)"
             ),
             expected_output=f"Local report path: {ctx.report_dir}/evaluation_report.md",
             agent=rep_a, context=[t_analyze, t_execute],
@@ -545,10 +565,23 @@ class EvaluationCrew:
     # Public entry point
     # ------------------------------------------------------------------
 
-    def run(self, target_repo_url: str) -> str:
+    def run(self, target_repo_url: str, user_query: str | None = None) -> str:
+        """
+        Run the full evaluation pipeline.
+
+        Args:
+            target_repo_url: GitHub repository URL to evaluate.
+            user_query:      Optional free-text question / focus area from the
+                             user (e.g. "重点分析线程安全" or "focus on error handling").
+                             Injected into BRD, test-gen, and execute task
+                             descriptions so every agent is aware of it.
+        """
         ctx = EvalContext(target_repo_url)
         ctx.report_dir.mkdir(parents=True, exist_ok=True)
         (ctx.report_dir / "test_logs").mkdir(parents=True, exist_ok=True)
+
+        # Expose ctx so main.py can read report_dir / run_id after kickoff
+        self._last_ctx = ctx
 
         # ---- smart-skip pre-checks -----------------------------------
         checker = SmartSkipChecker(ctx)
@@ -562,11 +595,10 @@ class EvaluationCrew:
         tgen_a = self._testgen_agent()
         exec_a = self._executor_agent()
         rep_a  = self._reporter_agent()
-        tasks  = self._make_tasks(ctx, env_a, ana_a, tgen_a, exec_a, rep_a)
+        tasks  = self._make_tasks(ctx, env_a, ana_a, tgen_a, exec_a, rep_a,
+                                  user_query=user_query)
 
         # ---- memory: OFF by default ----------------------------------
-        # 硅基流动 has no OpenAI embedding endpoint → keep memory=False.
-        # To enable: set CREWAI_MEMORY=true and EMBEDDING_MODEL=BAAI/bge-m3
         use_memory = os.getenv("CREWAI_MEMORY", "false").lower() == "true"
         crew_kwargs: dict = {
             "agents":  [env_a, ana_a, tgen_a, exec_a, rep_a],
@@ -588,9 +620,10 @@ class EvaluationCrew:
 
         crew = Crew(**crew_kwargs)
         logger.info(
-            "Kickoff | repo=%s  run_id=%s  memory=%s  model=%s",
+            "Kickoff | repo=%s  run_id=%s  memory=%s  model=%s  query=%s",
             target_repo_url, ctx.run_id, use_memory,
             _normalize_model(self._raw_model, self._base_url),
+            f'"{user_query}"' if user_query else "(none)",
         )
         result = crew.kickoff(inputs={
             "target_repo_url": target_repo_url,
@@ -598,5 +631,6 @@ class EvaluationCrew:
             "container_name":  ctx.container_name,
             "report_dir":      str(ctx.report_dir),
             "run_id":          ctx.run_id,
+            "user_query":      user_query or "",
         })
         return str(result)
